@@ -10,7 +10,7 @@ enum AppSection: String, CaseIterable {
         case .remotes: return L("我的网盘", "Remotes")
         case .browse: return L("浏览网盘", "Browse")
         case .organize: return L("整理网盘", "Organize")
-        case .speedtest: return L("测速与推荐", "Speed test")
+        case .speedtest: return L("速度与网络", "Speed & network")
         case .settings: return L("上传设置", "Settings")
         case .log: return L("运行日志", "Logs")
         case .help: return L("帮助 / 关于", "Help / About")
@@ -113,6 +113,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         didLaunch = true
         Task {
             await engine.bootstrap()
+            NASLink.shared.start(engine: engine)   // Gigaferry NAS: pairing + queue polling (no-op until paired)
+            NASStatsReporter.shared.start(engine: engine)   // this Mac's link speeds → the NAS's dashboard (only when paired)
+            NASTransfers.shared.loadAndResume()             // this Mac ↔ NAS file transfers left running last time
+            MacPlanRunner.shared.start(engine: engine)      // backup plans the NAS gives this Mac (iCloud Drive, Mac folders)
             if !pendingOpenURLs.isEmpty { let u = pendingOpenURLs; pendingOpenURLs = []; handleOpened(u) }
             showFirstRunOnboardingIfNeeded()
         }
@@ -126,6 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         // Self-test / snapshots of the language picker and the tour (WelcomeTourSelfTest.swift)
         if let r = rootSplit { WelcomeTourSelfTest.runIfRequested(engine: engine, root: r) }
         if let snap = ProcessInfo.processInfo.environment["GIGAFERRY_SNAPSHOT"] { runSnapshots(to: snap) }
+        if isTestDataDir, let lab = ProcessInfo.processInfo.environment["GIGAFERRY_TOPO_LAB"], let r = rootSplit { FlowTopologyLab.run(dir: lab, root: r, window: windowController.window, engine: engine) }
         // Self-test: window-button / sidebar geometry (see WindowChrome.swift)
         if ProcessInfo.processInfo.environment["GIGAFERRY_SELFTEST_CHROME"] != nil, let w = windowController.window, let r = rootSplit {
             ChromeSelfTest.run(window: w, root: r, engine: engine)
@@ -137,6 +142,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if ProcessInfo.processInfo.environment["GIGAFERRY_SELFTEST_ACCOUNTS"] != nil { AccountsSelfTest.run(engine: engine) }
         // Self-test: translation lookups, language persistence, Settings Simple / Geek (I18nSelfTest.swift)
         if ProcessInfo.processInfo.environment["GIGAFERRY_SELFTEST_I18N"] != nil { I18nSelfTest.run(engine: engine) }
+        // Self-test: Gigaferry NAS pairing, account hand-over, NAS folders, download jobs (NASSelfTest.swift; a real NAS server binary)
+        if ProcessInfo.processInfo.environment["GIGAFERRY_SELFTEST_NAS"] != nil, let r = rootSplit { NASSelfTest.run(engine: engine, root: r) }
+        if ProcessInfo.processInfo.environment["GIGAFERRY_SELFTEST_RESUME"] != nil { BigSelfTest.run(engine: engine) }
         // Self-test: where uploads land + same-name rules (UploadNaming.swift)
         if ProcessInfo.processInfo.environment["GIGAFERRY_SELFTEST_NAMING"] != nil { UploadNamingSelfTest.run(engine: engine) }
         // Running from the disk image / a translocated copy: offer once to move into Applications (never in test runs)
@@ -185,6 +193,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         NSApp.activate(ignoringOtherApps: true)
         application(NSApp, open: urls)
+    }
+    /// Services → "Copy to NAS with Gigaferry…" / "Back up to NAS and Google Drive": pick a NAS folder, then this Mac
+    /// sends the items over the local network (resumable; NASFiles.swift), the second one also uploads to Google Drive.
+    @objc func copyToNASWithGigaferry(_ pboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString>) {
+        servicesToNAS(pboard, alsoGoogle: false, error: error)
+    }
+    @objc func backupToNASAndGoogleWithGigaferry(_ pboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString>) {
+        servicesToNAS(pboard, alsoGoogle: true, error: error)
+    }
+    private func servicesToNAS(_ pboard: NSPasteboard, alsoGoogle: Bool, error: AutoreleasingUnsafeMutablePointer<NSString>) {
+        let urls = (pboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+        guard !urls.isEmpty else { error.pointee = L("没有可以复制的文件", "No files to copy") as NSString; return }
+        NSApp.activate(ignoringOtherApps: true)
+        showMainWindow()
+        guard NASLink.shared.isPaired else {
+            let a = NSAlert()
+            a.messageText = L("还没有配对 NAS", "No NAS paired yet")
+            a.informativeText = L("先在「设置 → Gigaferry NAS」里配对你的 NAS，之后就能从访达右键直接复制到 NAS。",
+                                  "Pair your NAS first in Settings → Gigaferry NAS; then you can copy to it straight from Finder's right-click menu.")
+            a.addButton(withTitle: L("打开设置", "Open Settings")); a.addButton(withTitle: L("取消", "Cancel"))
+            if a.runModal() == .alertFirstButtonReturn { rootSplit?.selectSection(.settings) }
+            return
+        }
+        rootSplit?.selectSection(.transfers)
+        guard let parent = rootSplit else { return }
+        NASDownloadSheet.presentCopy(from: parent, engine: engine, urls: urls, alsoGoogle: alsoGoogle) { _ in }
     }
     /// The selector versions before the rename registered, in case macOS still has that Services entry cached.
     @objc(uploadWithCloudFerry:userData:error:)
@@ -509,6 +543,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         fileMenu.addItem(withTitle: L("新建任务…", "New Transfer…"), action: #selector(menuNewTransfer), keyEquivalent: "n").target = self
         fileMenu.addItem(withTitle: L("连接 Google Drive…", "Connect Google Drive…"), action: #selector(menuConnect), keyEquivalent: "").target = self
         fileMenu.addItem(.separator())
+        if NASLink.shared.isOffered {
+            fileMenu.addItem(withTitle: L("下载到 NAS…", "Download to NAS…"), action: #selector(menuSendToNAS), keyEquivalent: "").target = self
+            nasToDriveMenu.menu = NSMenu(); nasToDriveMenu.menu.delegate = nasToDriveMenu      // a menu has one place only
+            nasToDriveMenu.browse = { [weak self] in self?.browse }
+            fileMenu.addItem(withTitle: L("备份到 Google Drive", "Back Up to Google Drive"), action: nil, keyEquivalent: "").submenu = nasToDriveMenu.menu
+            fileMenu.addItem(.separator())
+        }
         fileMenu.addItem(withTitle: L("刷新", "Refresh"), action: #selector(menuRefresh), keyEquivalent: "r").target = self
         fileMenu.addItem(withTitle: L("在当前处搜索", "Find"), action: #selector(menuFind), keyEquivalent: "f").target = self
         fileItem.submenu = fileMenu
@@ -607,6 +648,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             if item !== pauseItem { item.title = engine.globalPaused ? L("全部继续", "Resume All") : L("全部暂停", "Pause All") }
             // Nothing to pause on an empty queue (a stray ⌥⌘P would silently hold the next card)
             return engine.globalPaused || engine.jobs.contains { !$0.status.isFinal }
+        case #selector(menuSendToNAS):
+            return browse?.canSendSelectionToNAS ?? false
         case #selector(menuRetryFailed):
             return !engine.failedJobs.isEmpty
         case #selector(menuClearFinished):
@@ -622,6 +665,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
     }
     @objc private func menuNewTransfer() { rootSplit?.newTransfer() }
+    @objc private func menuSendToNAS() { browse?.sendSelectionToNAS() }
+    private let nasToDriveMenu = NASToDriveMenu()
+    private var browse: BrowseVC? { rootSplit?.currentVC as? BrowseVC }
     @objc private func menuConnect() { rootSplit?.connectDrive() }
     @objc private func menuSetUpDrive() { showOnboarding(nil) }
     @objc private func menuShowTour() { showMainWindow(); rootSplit?.showTour() }
@@ -1176,6 +1222,7 @@ final class SidebarVC: NSViewController {
         ])
 
         engine.uiChange.sink { [weak self] in self?.updateStatus() }.store(in: &cancellables)
+        NASLink.shared.changes.sink { [weak self] in self?.updateStatus() }.store(in: &cancellables)
         NotificationCenter.default.addObserver(forName: .cfThemeChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateThemeButton() }
         }
@@ -1229,7 +1276,17 @@ final class SidebarVC: NSViewController {
         case .done, .doneWithIssues, .idle:
             badge = engine.attentionBadge ?? (pending > 0 ? "\(pending)" : nil)
         }
-        items[.transfers]?.setBadge(badge)
+        // Nothing local to show: the paired NAS's activity (running download's percentage, else its active count)
+        let nas = NASLink.shared
+        var nasBadge: String? = nil
+        var tip: String? = nil
+        if nas.isPaired, !nas.activeJobs.isEmpty {
+            if let r = nas.runningJob, r.progress.totalBytes > 0, !r.progress.listing { nasBadge = "\(Int(r.progress.fraction * 100))%" }
+            else { nasBadge = "\(nas.activeJobs.count)" }
+            tip = L("NAS 上：\(nas.activeJobs.count) 个进行中/排队", "On the NAS: \(nas.activeJobs.count) active")
+        }
+        items[.transfers]?.setBadge(badge ?? nasBadge)
+        items[.transfers]?.toolTip = tip
     }
 }
 
@@ -1257,4 +1314,20 @@ final class SidebarVC: NSViewController {
     out.append(NSAttributedString(string: "  " + title, attributes: [
         .font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor.tertiaryLabelColor]))
     return out
+}
+
+/// File → Back Up to Google Drive ▸ one line per account, for what is selected on the NAS in Browse
+@MainActor
+final class NASToDriveMenu: NSObject, NSMenuDelegate {
+    var menu = NSMenu()
+    var browse: () -> BrowseVC? = { nil }
+    override init() { super.init(); menu.delegate = self }
+    func menuNeedsUpdate(_ m: NSMenu) {
+        m.removeAllItems()
+        if let b = browse(), b.canBackUpSelectionToDrive {
+            for it in b.driveTargetsMenu().items { m.addItem(it.copy() as! NSMenuItem) }
+        } else {
+            m.addItem(withTitle: L("先在「浏览网盘」里选中 NAS 上的文件", "Select files on the NAS in Browse first"), action: nil, keyEquivalent: "").isEnabled = false
+        }
+    }
 }

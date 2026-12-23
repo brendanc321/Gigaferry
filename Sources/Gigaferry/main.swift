@@ -10,6 +10,9 @@ do {
     }
 }
 
+// Self-test worker for the big-file kill -9 test (BigSelfTest.swift): no window, no queue, test data folder only
+BigWorker.runIfRequested()
+
 // Self-test: monospaced fonts are kept and never nil (MonoFontsSelfTest.swift); touches no data
 if ProcessInfo.processInfo.environment["GIGAFERRY_SELFTEST_FONTS"] != nil {
     MainActor.assumeIsolated { MonoFontsSelfTest.run() }

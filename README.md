@@ -29,7 +29,7 @@
   <img src="docs/screenshots/transfers-dark.png" width="880" alt="Gigaferry uploading to Google Drive at full speed with a live throughput monitor">
 </p>
 
-> **What's new:** Gigaferry now speaks **9 languages** (English, 简体中文, 繁體中文, 日本語, 한국어, Español, Français, Deutsch, Português), with a language picker and a short animated tour on first launch. Browse gets right-click **Move to…** with a folder tree, a prompt before anything with the same name is replaced, and **⌘Z to undo** moves. A new **Where uploads go & naming** setting, a **Simple / Geek** switch for Settings, and files dropped into a folder you picked now land right in it. [Release notes](https://github.com/brendanc321/Gigaferry/releases/latest).
+> **New in 1.8: huge files pick up where they stopped.** Uploads to and downloads from Google Drive of files of 1 GB or more now continue from the last saved byte after a dropped connection, a crash or a restart, instead of starting over. And **Speed & network** shows your transfers live, as streams of sand flowing between Google Drive, your router and your Mac. [Release notes](https://github.com/brendanc321/Gigaferry/releases/latest).
 
 ---
 
@@ -99,7 +99,7 @@ You can start with Quick start and switch later from **Remotes → Use my own ke
 
 ### 4. Browse and download
 
-Open **Browse** to see your Drive like Finder. Drag files or folders to Finder to download them, or right-click → *Download to…*. To go faster, pick a preset in **Settings** or run **Speed test**.
+Open **Browse** to see your Drive like Finder. Drag files or folders to Finder to download them, or right-click → *Download to…*. To go faster, pick a preset in **Settings** or run the speed test on the **Speed & network** page.
 
 More detail: **[Getting started guide](docs/getting-started.md)** · **[Troubleshooting](#troubleshooting)**
 
@@ -130,6 +130,7 @@ More detail: **[Getting started guide](docs/getting-started.md)** · **[Troubles
   - Queue several drives and leave it overnight. Gigaferry handles Google's 750 GB/day upload cap by itself: it pauses uploads to that account, then picks up again on its own.
   - Pull a card out by mistake and the task waits for that exact card. Plug it back in and it continues without re-sending finished files.
   - It retries network errors, resumes after a crash or reboot, and **checks every file** when it's done.
+  - A 300 GB clip that stops at 299 GB **continues from there**; it doesn't start over.
 - 🔒 **Private by design.** There are no servers, no accounts and no telemetry. Your Google sign-in never leaves your Mac.
 - ✨ **Native and beautiful.**
   - Swift + AppKit, menu bar panel and Dock progress;
@@ -153,6 +154,7 @@ Anyone who moves **a lot of data** in or out of Google Drive:
   - up to 32 parallel file transfers;
   - parallel streams for large downloads;
   - tunable chunk size, buffers and API request rate.
+- **Huge files continue where they stopped (new in 1.8):** files of 1 GB or more going to or coming from Google Drive resume from the last saved byte after a network drop, a crash, a restart or a pulled card. Google is asked what it already has and only the rest is sent; the finished file is compared with Google Drive's checksum. Change the size (1, 4 or 16 GB) or turn it off in **Settings → Geek → Reliability**.
 - **One-click presets:** Balanced, *many small files* (photo cards), *single huge file* (video), *overnight multi-drive*. You can give a single queued task its own preset from its right-click menu.
 - **Speed test** against your real cloud, with recommended settings.
 - **Live speed limit (new in 1.4):** a **Speed** menu in the Transfers header and the menu bar: Full speed, 50, 20 or 5 MB/s, *Pause for 1 hour* or *Pause until 23:00*. It applies right away to running transfers, a "Limited to 20 MB/s" chip shows where the speed is displayed, and it's remembered after a restart.
@@ -268,11 +270,16 @@ Anyone who moves **a lot of data** in or out of Google Drive:
   - speed in MB/s and Mbps, with an LED throughput meter (1 / 5 min);
   - average, peak, active connections, ETA and an **"all done ≈ 15:36"** forecast, plus "starts ≈" on each waiting task;
   - the speed and ETA drop to idle the moment nothing is transferring, so they never freeze on the last number.
+- **Speed & network (new in 1.8):** a live map of where your data is going, drawn by the graphics chip at your display's own refresh rate. Each transfer is a stream of sand: the faster it is, the denser and quicker the sand. Point at anything for the numbers. The speed test is on the same page.
 - **"All done" summary (new in 1.4):** when the queue finishes you get one card with how much moved, how long it took, average and peak speed, which cards are verified and safe to format, and anything that needs attention (with **Retry failed**). One notification for the whole queue, not one per task.
 - **Tidy queue:** *Retry failed (N)*, *Clear finished* (keeps failed tasks unless you say otherwise), and shortcuts ⌥⌘P (pause all), ⇧⌘R (retry failed), ⌘⌫ (clear finished).
 - **Per-file view:** every file in flight with progress and speed, plus recently finished files including failures.
 - **Menu bar panel**, **Dock badge** and notifications. Sizes are shown like Finder does (750 GB = 750,000,000,000 bytes).
 - **History** of every transfer, with shoot details and check results (CSV export), and readable **logs**.
+
+<p align="center">
+  <img src="docs/screenshots/speed-network-dark.png" width="640" alt="Gigaferry Speed &amp; network: an upload and a download drawn as streams of sand between Google Drive, the router and the Mac">
+</p>
 
 ### Clouds & accounts
 - **Google Drive:**
@@ -389,7 +396,10 @@ The Google Drive website and desktop app move only a few files at a time, and ea
 The official app keeps a local cache of your Drive, which macOS often counts as "System Data" in Storage settings. Gigaferry doesn't sync or cache anything: files stream directly between your disk and Google Drive.
 
 **How fast can I upload to Google Drive with my internet?**
-Try the [live speed check](https://brendanc321.github.io/cloudferry-site/#speedcheck). It measures one connection against many in parallel, recommends a Gigaferry preset, and estimates how long a card or a terabyte will take. Inside the app, **Speed test** measures your real speed to your own Drive.
+Try the [live speed check](https://brendanc321.github.io/cloudferry-site/#speedcheck). It measures one connection against many in parallel, recommends a Gigaferry preset, and estimates how long a card or a terabyte will take. Inside the app, the speed test on the **Speed & network** page measures your real speed to your own Drive.
+
+**What happens if a 200 GB upload to Google Drive is interrupted?**
+Gigaferry continues it. For files of 1 GB or more it saves its position as it goes, so after a dropped connection, a crash or a restart it asks Google how much has arrived and sends only the rest. Downloads work the same way. Google keeps an unfinished upload for about a week; after that the file starts again. When the file is complete, its checksum is compared with Google Drive's.
 
 **Can I use two Google accounts, or my company's Shared drives, in one app?**
 Yes. In **Browse**, click **Add Google account…** and sign in with the other account (for example your company's Google Workspace). Each account shows its My Drive, its Shared drives and Shared with me, and any Shared drive can be a backup destination. Tip: if the browser signs you straight into your usual account, choose *Use another account* on Google's page or use a private window.
@@ -496,7 +506,11 @@ Guides: [Getting started](docs/getting-started.md) · [Connect to Google Drive /
 - **备份储存卡和移动硬盘**：一键把 SD 卡、SSD 备份到谷歌网盘，多卡排队整夜挂机，自动处理每天约 750 GB 的上传上限，传完逐个核对文件。
 - **其他云盘**：基于 rclone，同样支持 Dropbox、OneDrive、S3 等 70 多种云存储。
 
-**新功能**
+**1.8 新功能**
+- **大文件从断点接着传**：1 GB 以上的文件，上传到 Google Drive 或从 Google Drive 下载时，断网、闪退、重启或拔了卡之后，都从上次的位置接着传，不用从头来。传完和 Google Drive 的校验码比对。可以在「设置 → 极客 → 可靠性」里改成 4 GB、16 GB 或关掉。
+- **「速度与网络」页**：实时画出数据正往哪里走。每一股沙是一路传输，越快沙越密、跑得越快；鼠标放上去看具体数字。测速也在这一页。
+
+**1.6 新功能**
 - **9 种界面语言**：简体中文、繁體中文、English、日本語、한국어、Español、Français、Deutsch、Português。第一次打开先选语言（标出你 Mac 的语言为「推荐」），接着是 6 张带动画的功能介绍；以后在「帮助 → 查看教程…」里还能再看。
 - **右键「移动到…」**：在「浏览网盘」里右键 →「移动到…」，弹出的文件夹树已经展开到你现在的位置，路径再深也是点一下目标、按「移到这里」就完成。最近移到过的文件夹做成快捷按钮。
 - **同名不再被直接替换**：移动（包括拖放）遇到同名的，先问你：两个都留（移过去的改名为 `clip 2.mp4`）/ 替换（旧的进 Google Drive 回收站）/ 跳过。

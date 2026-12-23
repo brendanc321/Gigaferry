@@ -282,6 +282,10 @@ final class HoverSidebarButton: NSButton {
 
 final class SparklineView: NSView {
     var values: [Double] = [] { didSet { needsLayout = true } }
+    /// Line colour (the speed page draws relay links in the warning colour)
+    var tint: NSColor = Theme.accent { didSet { updateColors() } }
+    /// How many of the latest values span the width
+    var points = 40 { didSet { needsLayout = true } }
     private let lineLayer = CAShapeLayer()
     private let areaLayer = CAGradientLayer()
     private let areaMask = CAShapeLayer()
@@ -301,8 +305,8 @@ final class SparklineView: NSView {
 
     private func updateColors() {
         let render = {
-            self.lineLayer.strokeColor = Theme.accent.cgColor
-            self.areaLayer.colors = [Theme.accent.withAlphaComponent(0.30).cgColor, Theme.accent.withAlphaComponent(0).cgColor]
+            self.lineLayer.strokeColor = self.tint.cgColor
+            self.areaLayer.colors = [self.tint.withAlphaComponent(0.30).cgColor, self.tint.withAlphaComponent(0).cgColor]
         }
         if #available(macOS 11.0, *) { effectiveAppearance.performAsCurrentDrawingAppearance { render() } } else { render() }
     }
@@ -311,7 +315,7 @@ final class SparklineView: NSView {
         super.layout()
         let w = bounds.width, h = bounds.height
         guard w > 1, h > 2 else { return }
-        let n = 40
+        let n = max(2, points)
         var vals = values.suffix(n).map { $0 }
         if vals.count < n { vals = Array(repeating: 0.0, count: n - vals.count) + vals }
         let maxV = max(vals.max() ?? 1, 1)

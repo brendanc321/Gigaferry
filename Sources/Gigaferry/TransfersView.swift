@@ -23,6 +23,7 @@ final class TransfersVC: NSViewController, Refreshable {
 
     // 实时监控面板（v1.3）
     private let telemetry = LiveTelemetryCard()
+    private let nasSection = NASQueueSection()
 
     // v1.4 live state: "All done" summary / "Last run", Retry failed, forecast
     private let summaryBox = NSStackView()
@@ -86,6 +87,11 @@ final class TransfersVC: NSViewController, Refreshable {
         queueBox.widthAnchor.constraint(equalTo: queueSection.widthAnchor).isActive = true
         add(queueSection)
 
+        // Gigaferry NAS: the paired NAS's queue (hidden while no NAS is paired; see NASQueueView.swift)
+        nasSection.openSettings = { [weak self] in (self?.view.window?.contentViewController as? RootSplitVC)?.selectSection(.settings) }
+        add(nasSection)
+        nasSection.onActivity = { [weak self] in self?.refresh() }
+
         add(dropCard())
         add(volumesBox)
         tipsCard = TipsCard(tips: tips())
@@ -148,7 +154,7 @@ final class TransfersVC: NSViewController, Refreshable {
         DispatchQueue.main.async { [weak engine] in engine?.postRevealInBrowse(remote: r, path: path) }
     }
 
-    func refreshOnShow() { syncDestFields(); refresh(); tipsCard?.setTips(tips()) }
+    func refreshOnShow() { syncDestFields(); refresh(); tipsCard?.setTips(tips()); nasSection.refresh(); NASLink.shared.visibilityChanged() }
 
     override func viewDidAppear() {
         super.viewDidAppear()
@@ -272,9 +278,12 @@ final class TransfersVC: NSViewController, Refreshable {
         guard isViewLoaded, view.window != nil else { return }
         let state = engine.queueState
         if Date().timeIntervalSince(forecastAt) >= 1 { forecast = engine.queueForecast(); forecastAt = Date() }
-        subtitle.stringValue = subtitleText(state)
+        // The NAS at work while this Mac isn't: its tasks come first, last week's "All done" steps back
+        let nasBusy = nasSection.activeCount > 0 && { switch state { case .idle, .done, .doneWithIssues: return true; default: return false } }()
+        subtitle.stringValue = nasBusy ? L("NAS 上有 \(nasSection.activeCount) 个任务在传", "\(nasSection.activeCount) task(s) under way on the NAS") : subtitleText(state)
+        placeNAS(first: nasBusy)
         markSeenIfVisible()
-        rebuildSummary(state)
+        rebuildSummary(state, quiet: nasBusy)
         pauseButton.setTitle(engine.globalPaused ? L("全部继续", "Resume all") : L("全部暂停", "Pause all"))
         pauseButton.setSymbol(engine.globalPaused ? "play.fill" : "pause.fill")
         pauseButton.isHidden = engine.jobs.allSatisfy { $0.status.isFinal }
@@ -350,11 +359,19 @@ final class TransfersVC: NSViewController, Refreshable {
     }
 
     /// "All done" card while the latest summary is fresh; afterwards a collapsible "Last run" row (only when idle).
-    private func rebuildSummary(_ state: QueueState) {
+    /// The NAS's section above this Mac's summary and queue, or in its usual place below them
+    private func placeNAS(first: Bool) {
+        let views = content.arrangedSubviews
+        guard let at = views.firstIndex(of: nasSection), let summary = views.firstIndex(of: summaryBox), let queue = views.firstIndex(of: queueSection), (at < summary) != first else { return }
+        content.removeArrangedSubview(nasSection)
+        content.insertArrangedSubview(nasSection, at: first ? summary : queue)      // the queue moved up by one when it left
+    }
+
+    private func rebuildSummary(_ state: QueueState, quiet: Bool) {
         let s = engine.lastRun
         let mode: String
         switch state {
-        case .done, .doneWithIssues: mode = "card"
+        case .done, .doneWithIssues: mode = quiet ? "last" : "card"
         case .idle: mode = s == nil ? "none" : "last"
         case .running, .verifying, .waiting, .paused: mode = "none"
         }
@@ -386,7 +403,7 @@ final class TransfersVC: NSViewController, Refreshable {
         "\(j.id.uuidString)\(j.status.rawValue)\(j.verified)\(j.hasSizeInfo)\(engine.verifyingJobs.contains(j.id))\(j.autoRetries ?? 0)\(j.verifyNote ?? "")\(j.sourceLabel)\(j.includeFiles?.count ?? -1)\(j.error?.count ?? 0)"
             + "\(j.verifyState?.rawValue ?? "")\(j.errorKind?.rawValue ?? "")\(j.failedFiles?.count ?? 0)\(engine.isVerifyRunning(j.id))\(verifyBucket(j))\(j.destFs)"
             + (j.status == .queued ? engine.presetTag(for: j) + "\(engine.hasOlderSettings(j))\(j.presetPinned ?? false)" : "")
-            + "\(j.verifyPending ?? false)"
+            + "\(j.verifyPending ?? false)\(j.resume?.notes.count ?? 0)\(j.bigFile ?? false)"
     }
 
     /// Verify progress in 10 % steps (the row is rebuilt at most ~10 times per check)
@@ -898,7 +915,10 @@ final class JobRowView: ThemedBox, NSDraggingSource {
                 let file = caption(Self.fileString(job), .tertiaryLabelColor)
                 file.lineBreakMode = .byTruncatingMiddle
                 liveFile = file
-                info = vstack([hstack([pct, stat], spacing: 10), file], spacing: 4)
+                var lines: [NSView] = [hstack([pct, stat], spacing: 10), file]
+                // Big files: how the last interruption went ("Resumed at 312.4 GB — nothing already uploaded was sent again")
+                if job.bigFile == true, let n = job.resume?.notes.last { lines.append(caption("↻ " + n, Theme.accent)) }
+                info = vstack(lines, spacing: 4)
             } else {
                 rows.append(bar)
                 DispatchQueue.main.async { bar.setIndeterminate(true) }
@@ -915,12 +935,18 @@ final class JobRowView: ThemedBox, NSDraggingSource {
                 if let avg = job.averageSpeed { parts.append(L("平均 ", "avg ") + Format.speed(avg)) }
             }
             var v: [NSView] = [caption(parts.joined(separator: "  ·  "))]
+            if let r = job.resume, r.interruptions > 0 {
+                v.append(caption(L("↻ 中断 \(r.interruptions) 次，每次都从断点继续：省下重传 \(Format.bytes(r.bytesSaved))，重传 \(Format.bytes(r.resent))",
+                                   "↻ Interrupted \(r.interruptions)×, continued from where it stopped each time: \(Format.bytes(r.bytesSaved)) not sent again, \(Format.bytes(r.resent)) re-sent"), Theme.accent, lines: 2))
+            }
             v += Self.verifyCaptions(job, engine)
             info = vstack(v, spacing: 4)
         case .failed:
             if let p = job.problemInfo { info = Self.problemView(job, engine, p) }
         case .waitingDailyCap:
             info = caption(L("已达每日上限，将于 ", "Daily cap hit; resumes ") + Format.relative(job.resumeAfter) + L(" 自动续传", ""), .systemOrange)
+        case .waitingRetry where job.errorKind == .offline && job.bigFile == true:
+            info = caption(job.error?.components(separatedBy: "\n").first ?? L("等网络恢复后从断点继续", "Continues from where it stopped when the network is back"), .systemOrange, lines: 2)
         case .waitingRetry where job.errorKind == .offline:
             if let p = job.problemInfo { info = Self.problemView(job, engine, p) }
         case .waitingRetry:
@@ -929,6 +955,9 @@ final class JobRowView: ThemedBox, NSDraggingSource {
                                        + L(" 自动重试（第 \(n)/\(maxN) 次）。已传完的文件不会重传。", " (\(n)/\(maxN)). Finished files won't be re-sent."), .systemOrange, lines: 2)]
             if let err = job.error { v.append(caption(String(err.prefix(300)), .tertiaryLabelColor, lines: 2)) }
             info = vstack(v, spacing: 4)
+        case .paused where job.bigFile == true:
+            info = caption(job.error ?? (job.bytes > 0 ? L("已暂停 · 继续时从 \(Format.bytes(job.bytes)) 处接着传", "Paused · continues from \(Format.bytes(job.bytes)) when you resume")
+                                                       : L("已暂停", "Paused")), job.error == nil ? .secondaryLabelColor : .systemOrange, lines: 2)
         case .paused:
             info = caption(L("已暂停 · 继续时已传完的文件会自动跳过", "Paused · finished files are skipped when you resume"))
         case .queued:
@@ -997,7 +1026,8 @@ final class JobRowView: ThemedBox, NSDraggingSource {
                  btn("arrow.up.to.line", L("移到最前（下一个传）", "Move to top (next up)")) { engine.moveToTop(id) },
                  btn("xmark", L("取消", "Cancel")) { engine.cancel(id) }]
         case .running:
-            v = [btn("pause.fill", L("暂停（正在传的那个大文件下次从头传）", "Pause (the file in flight restarts next time)")) { engine.pause(id) },
+            v = [btn("pause.fill", job.bigFile == true ? L("暂停（继续时从断点接着传）", "Pause (continues from here when you resume)")
+                                                       : L("暂停（正在传的那个大文件下次从头传）", "Pause (the file in flight restarts next time)")) { engine.pause(id) },
                  btn("stop.fill", L("停止并取消", "Stop & cancel")) { engine.cancel(id) }]
         case .paused:
             v = [btn("play.fill", L("继续", "Resume")) { engine.resume(id) },

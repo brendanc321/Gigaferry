@@ -75,6 +75,7 @@ final class SettingsVC: NSViewController, Refreshable {
         add(appearanceCard())
         add(headerCard())
         add(connectionCard())
+        if NASLink.shared.isOffered { add(NASSettingsCard(engine: engine)) }
         add(behaviorCard())
         add(uploadNamingCard())
         add(cardBackupsCard())
@@ -491,6 +492,15 @@ final class SettingsVC: NSViewController, Refreshable {
         add(to: card, rowStepper(L("低层重试 --low-level-retries", "Low-level retries --low-level-retries"),
             L("单个文件遇到网络小错误的重试次数。建议 20–30。", "Retries for small per-file network errors. 20–30 recommended."),
             min: 1, max: 100, get: { self.s().lowLevelRetries }, set: { v in self.edit { $0.lowLevelRetries = v } }))
+        card.addDivider()
+        let sizes = [1024, 4096, 16384, 0]
+        add(to: card, rowPopup(L("大文件断点续传", "Big files continue where they stopped"),
+            L("这么大的文件由 Gigaferry 自己传（Google Drive 上传和下载）：断网、关机、拔卡、App 退出后都从断点继续，不用从头传；传完按 MD5 核对。更小的文件照常由 rclone 并行传。",
+              "Files this big are moved by Gigaferry itself (Google Drive uploads and downloads): after a network drop, a restart, an unplugged card or a quit they continue from where they stopped instead of starting over, and are checked by MD5 at the end. Smaller files keep going through rclone in parallel."),
+            items: [L("1 GB 及以上（推荐）", "1 GB and larger (recommended)"), L("4 GB 及以上", "4 GB and larger"), L("16 GB 及以上", "16 GB and larger"), L("关闭（全部交给 rclone）", "Off (everything through rclone)")],
+            width: 230,
+            get: { sizes.firstIndex(of: Prefs.object(forKey: "cf.bigFileMB") as? Int ?? 1024) ?? 0 },
+            set: { i in Prefs.set(sizes[i], forKey: "cf.bigFileMB") }))
         return card
     }
 

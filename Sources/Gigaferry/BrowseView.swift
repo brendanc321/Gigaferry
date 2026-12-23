@@ -415,6 +415,7 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
     private var sortKey = Prefs.string(forKey: "cf.browseSort") ?? "name"
     private var sortAsc = true
     private var engineSub: AnyCancellable?
+    private var nasSub: AnyCancellable?
     private var sidebarSignature = ""
     private var recentCache: (stamp: String, list: [RecentDest]) = ("", [])
     private var applyingSelection = false
@@ -480,6 +481,10 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
         FolderSizer.shared.engine = engine
         FolderSizer.shared.onEvent = { [weak self] ev in self?.sizerEvent(ev) }
         engineSub = engine.uiChange.sink { [weak self] in self?.engineTick() }
+        nasSub = NASLink.shared.changes.sink { [weak self] in
+            guard let self else { return }
+            if self.currentSidebarSignature() != self.sidebarSignature { self.rebuildSources() }
+        }
         // Organize / batch rename changed something: drop exactly those listings and folder sizes (v1.5)
         NotificationCenter.default.addObserver(forName: .cfCloudChanged, object: nil, queue: .main) { [weak self] n in
             let spec = n.userInfo?["spec"] as? String
@@ -595,6 +600,7 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
     private func currentSidebarSignature() -> String {
         engine.remotes.map(\.name).joined(separator: ",") + "|" + engine.accountsSignature + "|" + BrowseRoot.savedLinks.compactMap(\.folderID).joined(separator: ",")
             + "|" + recentBackups().map { $0.fs + "=" + $0.label }.joined(separator: ",") + "|" + Loc.current.rawValue
+            + "|" + (NASLink.shared.isPaired ? "nas:" + NASLink.shared.hostname : "")
     }
 
     private func refreshRecentAges() {
@@ -661,6 +667,11 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
                 }
             }
         }
+        if NASLink.shared.isPaired {   // the paired Gigaferry NAS, through its own API
+            sourceStack.addArrangedSubview(sectionLabel("NAS"))
+            add(BrowseRoot(kind: .nas, remote: NASPaths.spec, title: NASLink.shared.hostname), symbol: "server.rack",
+                tip: (NASLink.shared.pairing?.address ?? "") + "\n" + L("拖到这里 = 复制到 NAS（按住 ⌥ = 移动）", "Drop here = copy to the NAS (hold ⌥ = move)"))
+        }
         let links = BrowseRoot.savedLinks
         if !links.isEmpty {
             sourceStack.addArrangedSubview(sectionLabel(L("链接", "Links")))
@@ -690,6 +701,7 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
     /// The Browse location for an rclone spec: "gdrive", "gdrive,shared_with_me=true", "gdrive,root_folder_id=…"
     private func rootFor(spec: String) -> BrowseRoot? {
         if let s = sourceRows.first(where: { $0.path == nil && $0.root.spec == spec }) { return s.root }
+        if spec == NASPaths.spec { return NASLink.shared.isPaired ? BrowseRoot(kind: .nas, remote: NASPaths.spec, title: NASLink.shared.hostname) : nil }
         let base = FolderSizeStore.baseRemote(spec)
         guard let rem = engine.remote(named: base) else { return nil }
         if spec == base { return BrowseRoot(kind: .remote, remote: base, title: rem.isDrive ? L("我的云端硬盘", "My Drive") : base) }
@@ -1208,6 +1220,9 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
                                        "Shared drive · files here belong to the team and every member can see them; deleted items go to this drive's trash")
         case .remote:
             infoBanner.stringValue = ""
+        case .nas:
+            infoBanner.stringValue = L("NAS · 和 Google Drive 之间拖动由 NAS 直接传；和访达之间拖动走局域网。按住 ⌥ 拖动 = 移动。删除的东西进 NAS 的 _Gigaferry-trash。",
+                                       "NAS · drags to and from Google Drive are done by the NAS itself; to and from Finder over your network. Hold ⌥ to move. Deleted items go to the NAS's _Gigaferry-trash.")
         }
     }
 
@@ -1406,7 +1421,7 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
 
     /// Bottom bar: this folder's total + its age, or what's being worked on right now
     private func updateSizeStatus() {
-        guard let r = root, pageState == .loaded else { sizeBox.isHidden = true; sizeSpinner.stopAnimation(nil); return }
+        guard let r = root, pageState == .loaded, r.kind != .nas else { sizeBox.isHidden = true; sizeSpinner.stopAnimation(nil); return }
         let sizer = FolderSizer.shared, store = FolderSizeStore.shared
         let rec = store.lookup(spec: r.spec, path: path, id: folderID(r, path))
         let failed = sizer.failures[.init(spec: r.spec, path: path)]
@@ -1851,6 +1866,7 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
 
     private func canThumb(_ e: RemoteEntry) -> Bool {
         if e.isDir { return false }
+        if root?.kind == .nas { return e.isImage && e.size > 0 && e.size <= 25_000_000 }
         if let fid = e.fileID, meta[fid]?.thumbnailLink != nil { return true }
         return e.isImage || e.isVideo || e.ext == "pdf"
     }
@@ -1863,6 +1879,11 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
             guard let self else { return }
             let img = await ThumbnailStore.shared.load(key) { [weak self] in
                 guard let self else { return nil }
+                if r.kind == .nas {   // small images straight from the NAS, scaled down here
+                    guard let abs = NASPaths.absolute(e.path), let c = NASLink.shared.apiClient,
+                          let d = try? await c.fileData(abs), let src = NSImage(data: d) else { return nil }
+                    return NASThumb.scaled(src, px: CGFloat(px))
+                }
                 if let fid = e.fileID, let link {
                     return await self.engine.driveThumbnail(remote: r.remote, fileID: fid, link: link, px: px)
                 }
@@ -2022,6 +2043,15 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
     private func dropOperation(_ info: NSDraggingInfo, root r: BrowseRoot, dir: String) -> NSDragOperation {
         if r.kind == .sharedWithMe && dir.isEmpty { return [] }     // "Shared with me" itself isn't a folder
         let items = dragItems(info)
+        // The NAS ↔ anything else: copy, or move with ⌥ (FILES.md); NAS roots themselves take drops only with one root
+        let optionHeld = NSEvent.modifierFlags.contains(.option)
+        if r.kind == .nas && dir.isEmpty && NASPaths.roots.count > 1 { return [] }
+        if r.kind == .nas, items.isEmpty { return hasFileURLs(info) ? (optionHeld ? .move : .copy) : [] }
+        if let from = items.first?.spec, (from == NASPaths.spec) != (r.kind == .nas) {
+            if r.kind == .link || r.kind == .sharedWithMe && dir.isEmpty { return [] }
+            if r.kind != .nas && engine.remote(named: r.remote)?.isDrive != true && !(isTestDataDir && engine.remote(named: r.remote)?.type == "alias") { return [] }
+            return optionHeld ? .move : .copy
+        }
         if items.isEmpty { return hasFileURLs(info) ? .copy : [] }
         if items.allSatisfy({ $0.spec == r.spec && FolderWalkMath.parent($0.path) == dir }) { return [] }   // already there
         if items.contains(where: { $0.spec == r.spec && $0.isDir && FolderWalkMath.isAncestorOrSelf($0.path, of: dir) }) { return [] }
@@ -2033,6 +2063,19 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
         guard !dropOperation(info, root: r, dir: dir).isEmpty else { return false }
         let items = dragItems(info)
         let where_ = dir.isEmpty ? r.title : (dir as NSString).lastPathComponent
+        let move = NSEvent.modifierFlags.contains(.option)
+        // The NAS and something else: routed per FILES.md (after the drag has finished, so sheets aren't run inside it)
+        if let fromSpec = items.first?.spec, (fromSpec == NASPaths.spec) != (r.kind == .nas) {
+            let same = items.filter { $0.spec == fromSpec }
+            DispatchQueue.main.async { [weak self] in self?.nasCrossDrop(same, fromSpec: fromSpec, to: r, dir: dir, where_: where_, move: move) }
+            return true
+        }
+        if r.kind == .nas, items.isEmpty {
+            let urls = (info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+            guard !urls.isEmpty, let abs = NASPaths.absolute(dir) else { return false }
+            DispatchQueue.main.async { [weak self] in self?.finderToNAS(urls, dir: abs, where_: where_, move: move) }
+            return true
+        }
         if let fromSpec = items.first?.spec {
             let same = items.filter { $0.spec == fromSpec }
             if CrossDrop.crosses(from: fromSpec, to: r.spec) {
@@ -2233,6 +2276,76 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
         else { apply(a.runModal()) }
     }
 
+    // MARK: The NAS ↔ Google Drive ↔ this Mac (gigaferry-nas docs/FILES.md)
+
+    /// What a move does to the originals, in words, for the confirmation
+    static func nasMoveConsequence(fromNAS: Bool, toNAS: Bool) -> String {
+        if fromNAS { return L("全部传完并核对无误后，NAS 上的原文件移到 NAS 的 _Gigaferry-trash（保留一段时间，可以找回）。",
+                              "Once everything has arrived and checks out, the originals on the NAS go to the NAS's _Gigaferry-trash (kept for a while, so you can get them back).") }
+        if toNAS { return L("全部传完并核对无误后，Google Drive 里的原文件移到 Google Drive 的回收站（30 天内可以恢复）。",
+                            "Once everything has arrived and checks out, the originals in Google Drive go to Google Drive's trash (restorable for 30 days).") }
+        return ""
+    }
+
+    private func confirmMove(_ title: String, _ body: String, button: String) -> Bool {
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = body
+        a.addButton(withTitle: button)
+        a.addButton(withTitle: L("取消", "Cancel"))
+        a.buttons.last?.keyEquivalent = "\u{1b}"
+        return a.runModal() == .alertFirstButtonReturn
+    }
+
+    /// Drive → NAS (the NAS downloads it, this Mac can sleep) or NAS → Drive (the NAS uploads it)
+    private func nasCrossDrop(_ items: [DragItem], fromSpec: String, to r: BrowseRoot, dir: String, where_: String, move: Bool) {
+        guard !items.isEmpty else { return }
+        let toNAS = r.kind == .nas
+        let fromName = toNAS ? engine.locationName(spec: fromSpec) : NASLink.shared.hostname
+        let toName = toNAS ? NASLink.shared.hostname : engine.locationName(spec: r.spec)
+        let what = items.count == 1 ? "“" + items[0].name + "”" : L("\(items.count) 项", "\(items.count) items")
+        if move {
+            guard confirmMove(L("把\(what)移动到 \(toName)？", "Move \(what) to \(toName)?"),
+                              L("从：\(fromName)\n到：\(toName) › \(where_)\n\n", "From: \(fromName)\nTo: \(toName) › \(where_)\n\n")
+                                + L("由 NAS 直接传输，这台 Mac 可以睡眠。", "The NAS moves the data itself; this Mac can sleep. ")
+                                + Self.nasMoveConsequence(fromNAS: !toNAS, toNAS: toNAS),
+                              button: L("移动", "Move")) else { return }
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let jobs: [NASJob]
+                if toNAS {
+                    guard let folder = NASPaths.absolute(dir) else { return }
+                    jobs = try await NASLink.shared.download(spec: fromSpec, items: items.map { ($0.path, $0.isDir) }, into: folder, move: move)
+                } else {
+                    jobs = try await NASLink.shared.upload(paths: items.compactMap { NASPaths.absolute($0.path) }, toSpec: r.spec, folder: dir, move: move)
+                }
+                let n = jobs.count
+                self.setInfo(move ? L("NAS 已接手 \(n) 个移动任务 → \(where_)（由 NAS 直接传，进度在传输页）",
+                                      "The NAS took \(n) move task(s) → \(where_) (done by the NAS itself; progress on the Transfers page)")
+                                  : L("NAS 已接手 \(n) 个复制任务 → \(where_)（由 NAS 直接传，进度在传输页）",
+                                      "The NAS took \(n) copy task(s) → \(where_) (done by the NAS itself; progress on the Transfers page)"))
+            } catch {
+                self.setWarning(error.localizedDescription)
+            }
+        }
+    }
+
+    /// Finder → NAS: this Mac sends the files over the local network (resumable, NASFiles.swift)
+    private func finderToNAS(_ urls: [URL], dir: String, where_: String, move: Bool) {
+        let what = urls.count == 1 ? "“" + urls[0].lastPathComponent + "”" : L("\(urls.count) 项", "\(urls.count) items")
+        if move {
+            guard confirmMove(L("把\(what)移动到 NAS？", "Move \(what) to the NAS?"),
+                              L("到：\(NASLink.shared.hostname) › \(where_)\n\n全部传到 NAS 以后，这台 Mac 上的原文件移到废纸篓（可以从废纸篓放回）。",
+                                "To: \(NASLink.shared.hostname) › \(where_)\n\nOnce everything is on the NAS, the originals on this Mac go to the Trash (you can put them back from there)."),
+                              button: L("移动", "Move")) else { return }
+        }
+        NASTransfers.shared.push(urls, toDir: dir, move: move)
+        setInfo(move ? L("正在把\(what)移动到 NAS › \(where_)（进度在传输页）", "Moving \(what) to the NAS › \(where_) (progress on the Transfers page)")
+                     : L("正在把\(what)复制到 NAS › \(where_)（进度在传输页）", "Copying \(what) to the NAS › \(where_) (progress on the Transfers page)"))
+    }
+
     /// Copies through the transfer queue: progress, pause, retries, the 750 GB/day guard, no time limit
     private func copyDropped(_ items: [DragItem], to r: BrowseRoot, dir: String, where_: String) {
         let jobs = CrossDrop.copyJobs(items, toSpec: r.spec, toDir: dir)
@@ -2268,6 +2381,12 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
         MainActor.assumeIsolated {
             guard let (item, e) = promisedItems[path], let r = root else { completionHandler(nil); return }
             let dir = url.deletingLastPathComponent()
+            if item.spec == NASPaths.spec {   // NAS → Finder: Range download, resumable, on the Transfers page
+                if let abs = NASPaths.absolute(e.path) { NASTransfers.shared.pull([(abs, e.isDir, e.size)], into: dir) }
+                setInfo(L("「\(e.name)」正在从 NAS 下载 → ", "“\(e.name)” is coming down from the NAS → ") + dir.lastPathComponent)
+                completionHandler(nil)
+                return
+            }
             if e.isDir || e.size > 300_000_000 {
                 // 大文件 / 文件夹：交给下载队列（有进度、可暂停、断网会重试）
                 let dest = e.isDir ? dir.appendingPathComponent(e.name).path : dir.path
@@ -2304,9 +2423,37 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
         guard r >= 0, r < entries.count else { return }
         openItem(entries[r])
     }
-    private func openItem(_ e: RemoteEntry) { if e.isDir { enter(e) } else { preview(e) } }
+    private func openItem(_ e: RemoteEntry) {
+        if e.isDir { enter(e) } else if root?.kind == .nas { openNASFile(e) } else { preview(e) }
+    }
+
+    /// A NAS file opens in its app after a quick download to the cache (big files: ask where to save instead)
+    private func openNASFile(_ e: RemoteEntry) {
+        guard let abs = NASPaths.absolute(e.path), let c = NASLink.shared.apiClient else { return }
+        guard e.size <= 2_000_000_000 else { downloadSelected(); return }
+        setInfo(L("正在打开「\(e.name)」…", "Opening “\(e.name)”…"))
+        Task { [weak self] in
+            do {
+                let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Gigaferry/nas-open", isDirectory: true)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                guard let req = c.fileRequest(abs) else { return }
+                let (tmp, resp) = try await c.session.download(for: req)
+                try NASClient.check((resp as? HTTPURLResponse)?.statusCode ?? 0, Data())
+                let dest = dir.appendingPathComponent(e.name)
+                try? FileManager.default.removeItem(at: dest)
+                try FileManager.default.moveItem(at: tmp, to: dest)
+                NSWorkspace.shared.open(dest)
+                self?.setInfo("")
+            } catch { self?.setWarning(L("打不开：", "Couldn't open: ") + error.localizedDescription) }
+        }
+    }
 
     func testOpenPreview(_ e: RemoteEntry) { preview(e) }
+    /// Self-test: open the paired NAS at a path
+    func testGoNAS(_ p: String) {
+        if currentSidebarSignature() != sidebarSignature { rebuildSources() }
+        go(BrowseRoot(kind: .nas, remote: NASPaths.spec, title: NASLink.shared.hostname), path: p)
+    }
     private func preview(_ e: RemoteEntry?) {
         guard let r = root else { return }
         let files = entries.filter { !$0.isDir }
@@ -2318,6 +2465,7 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
         let cmd = ev.modifierFlags.contains(.command), shift = ev.modifierFlags.contains(.shift)
         switch ev.keyCode {
         case 49: // 空格：快速预览
+            if root?.kind == .nas { if let e = selectedFirst(), !e.isDir { openNASFile(e) }; return true }
             if PreviewController.shared.isVisible { PreviewController.shared.close() } else { preview(selectedFirst()) }
             return true
         case 36, 76: // 回车：打开
@@ -2328,7 +2476,7 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
         case 125 where cmd: if let e = selectedFirst() { openItem(e) }; return true // ⌘↓
         case 33 where cmd: goBack(); return true // ⌘[
         case 30 where cmd: goForward(); return true // ⌘]
-        case 34 where cmd: getInfo(); return true // ⌘I
+        case 34 where cmd: if root?.kind != .nas { getInfo() }; return true // ⌘I
         case 45 where cmd && shift: newFolder(); return true // ⇧⌘N
         default: return false
         }
@@ -2355,6 +2503,22 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
             add(e.isDir ? L("打开", "Open") : L("快速预览", "Quick Look"), e.isDir ? "folder" : "eye", #selector(menuOpen))
         }
         add(L("下载到…", "Download to…"), "arrow.down.circle", #selector(menuDownload))
+        if root?.kind == .nas {   // the NAS: to Google Drive, download, rename, move, trash — the rest is Google Drive's
+            let to = driveTargets
+            if to.count == 1 { add(L("备份到 Google Drive…", "Back Up to Google Drive…"), "icloud.and.arrow.up", #selector(menuNASToDrive(_:))).representedObject = to[0] }
+            else if !to.isEmpty {
+                let it = add(L("备份到 Google Drive", "Back Up to Google Drive"), "icloud.and.arrow.up", #selector(menuNASToDrive(_:)))
+                it.action = nil; it.submenu = driveTargetsMenu()
+            }
+            m.addItem(.separator())
+            if sel.count == 1 { add(L("重命名…", "Rename…"), "pencil", #selector(menuRename)) }
+            if canMoveTo { add(L("移动到…", "Move to…"), "arrowshape.turn.up.right", #selector(menuMoveTo)) }
+            add(L("拷贝路径", "Copy path"), "doc.on.doc", #selector(menuCopyPath))
+            m.addItem(.separator())
+            add(L("移到 NAS 的回收站", "Move to the NAS's Trash"), "trash", #selector(menuDelete))
+            return
+        }
+        if canDownloadToNAS { add(L("下载到 NAS…", "Download to NAS…"), "server.rack", #selector(menuDownloadToNAS)) }
         if drive && sel.count == 1 {
             add(L("共享…", "Share…"), "person.crop.circle.badge.plus", #selector(menuShare))
             add(L("拷贝链接", "Copy link"), "link", #selector(menuCopyLink))
@@ -2387,6 +2551,10 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
         }
         add(L("新建文件夹", "New folder"), "folder.badge.plus", #selector(menuNewFolder))
         add(L("上传到这里…", "Upload here…"), "arrow.up.doc", #selector(menuUpload))
+        if root?.kind == .nas {
+            add(L("刷新", "Refresh"), "arrow.clockwise", #selector(menuRefresh))
+            return m
+        }
         if let r = root, isDrive(r) {
             add(L("共享这个文件夹…", "Share this folder…"), "person.crop.circle.badge.plus", #selector(menuShareFolder))
         }
@@ -2395,6 +2563,9 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
             add(L("把这里设为备份目的地", "Use this folder as backup destination"), "tray.and.arrow.up", #selector(menuUseHereAsDest)).state = here ? .on : .off
         }
         add(L("计算这里的文件夹大小", "Calculate folder sizes here"), "sum", #selector(menuCalcHere))
+        if canDownloadToNAS && !path.isEmpty {
+            add(L("把这个文件夹下载到 NAS…", "Download This Folder to NAS…"), "server.rack", #selector(menuDownloadFolderToNAS))
+        }
         add(L("刷新", "Refresh"), "arrow.clockwise", #selector(menuRefresh))
         return m
     }
@@ -2450,6 +2621,25 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
     }
     @objc private func menuOpen() { if let e = selectedFirst() { openItem(e) } }
     @objc private func menuDownload() { downloadSelected() }
+    @objc private func menuDownloadToNAS() { downloadSelectedToNAS() }
+    @objc private func menuNASToDrive(_ sender: NSMenuItem) { if let r = sender.representedObject as? String { backUpSelectionToDrive(r) } }
+    /// One line per Google account, for "Back Up to Google Drive ▸"
+    func driveTargetsMenu() -> NSMenu {
+        let m = NSMenu()
+        for r in driveTargets {
+            let it = m.addItem(withTitle: engine.displayName(forRemote: r) + "…", action: #selector(menuNASToDrive(_:)), keyEquivalent: "")
+            it.target = self; it.representedObject = r
+        }
+        return m
+    }
+    /// For the File menu: what can be done with the selection
+    var canSendSelectionToNAS: Bool { isViewLoaded && canDownloadToNAS && !selected().isEmpty }
+    var canBackUpSelectionToDrive: Bool { isViewLoaded && root?.kind == .nas && !selected().isEmpty && !driveTargets.isEmpty }
+    func sendSelectionToNAS() { if canSendSelectionToNAS { downloadSelectedToNAS() } }
+    @objc private func menuDownloadFolderToNAS() {
+        let name = (path as NSString).lastPathComponent
+        downloadSelectedToNAS([RemoteEntry(name: name, path: path, size: -1, isDir: true, modTime: nil)])
+    }
     @objc private func menuShare() { shareSelected() }
     @objc private func menuShareFolder() { shareCurrentFolder() }
     @objc private func menuCopyLink() { copyLink() }
@@ -2539,12 +2729,68 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
         panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = false
         panel.prompt = L("下载到这里", "Download here")
         guard panel.runModal() == .OK, let dest = panel.urls.first else { return }
+        if r.kind == .nas {
+            NASTransfers.shared.pull(sel.compactMap { e in NASPaths.absolute(e.path).map { ($0, e.isDir, e.size) } }, into: dest)
+            setInfo(L("正在从 NAS 下载 \(sel.count) 项 → ", "Downloading \(sel.count) item(s) from the NAS → ") + dest.lastPathComponent)
+            return
+        }
         for e in sel {
             let localDest = e.isDir ? dest.appendingPathComponent(e.name).path : dest.path
             engine.addJob(sourceFs: "\(r.spec):\(e.path)", sourceLabel: e.name, destFs: localDest, destLabel: dest.lastPathComponent,
                           direction: .download, isSingleFile: !e.isDir)
         }
         setInfo(L("已加入 \(sel.count) 个下载任务", "Queued \(sel.count) download(s)"))
+    }
+
+    /// Gigaferry NAS paired and this is a Google Drive location (My Drive, a Shared drive, Shared with me)
+    private var canDownloadToNAS: Bool {
+        guard NASLink.shared.isPaired, let r = root, r.kind != .link, let rem = engine.remote(named: r.remote) else { return false }
+        return rem.isDrive || (isTestDataDir && rem.type == "alias")   // tests: a local alias stands in for Drive
+    }
+
+    /// This Mac's Google accounts (tests: a local alias stands in for Drive)
+    private var driveTargets: [String] { engine.remotes.filter { $0.isDrive || (isTestDataDir && $0.type == "alias") }.map(\.name) }
+
+    /// Selected files on the NAS → a folder in one Google account, chosen in the usual folder picker. The NAS sends them itself.
+    private func backUpSelectionToDrive(_ remote: String) {
+        let sel = selected(); guard root?.kind == .nas, !sel.isEmpty else { return }
+        let who = engine.displayName(forRemote: remote), key = "cf.nas.backupFolder." + remote
+        let what = sel.count == 1 ? "“" + sel[0].name + "”" : L("\(sel.count) 项", "\(sel.count) items")
+        var o = DriveFolderPicker.Options()
+        o.title = L("备份到 Google Drive", "Back Up to Google Drive"); o.chooseTitle = L("备份到这里", "Back up here")
+        o.subtitle = L("\(what) → \(who)，由 NAS 直接传，这台 Mac 可以睡眠", "\(what) → \(who). The NAS sends it itself; this Mac can sleep")
+        let start = Prefs.string(forKey: key) ?? (engine.defaultDestRemote == remote ? engine.defaultDestPath : "")
+        DriveFolderPicker.present(from: self, engine: engine, remote: remote, initialPath: start, options: o) { [weak self] folder in
+            guard let self, let folder else { return }
+            Prefs.set(folder, forKey: key)
+            self.nasToDrive(sel.map(\.path), remote: remote, folder: folder)
+        }
+    }
+    private func nasToDrive(_ paths: [String], remote: String, folder: String) {
+        let where_ = engine.displayName(forRemote: remote) + (folder.isEmpty ? "" : " › " + folder)
+        Task { @MainActor [weak self] in
+            do {
+                let n = try await NASLink.shared.upload(paths: paths.compactMap { NASPaths.absolute($0) }, toSpec: remote, folder: folder).count
+                self?.setInfo(L("NAS 已接手 \(n) 个复制任务 → \(where_)（由 NAS 直接传，进度在传输页）", "The NAS took \(n) copy task(s) → \(where_) (done by the NAS itself; progress on the Transfers page)"))
+            } catch { self?.setWarning(error.localizedDescription) }
+        }
+    }
+    func testBackUpToDrive(_ remote: String, folder: String) { nasToDrive(selected().map(\.path), remote: remote, folder: folder) }
+
+    /// Right-click → Download to NAS…: the NAS downloads straight from Google Drive (NASDownloadSheet.swift)
+    private func downloadSelectedToNAS(_ items: [RemoteEntry]? = nil) {
+        guard let r = root, canDownloadToNAS else { return }
+        let sel = items ?? selected(); guard !sel.isEmpty else { return }
+        NASDownloadSheet.present(from: self, engine: engine, spec: r.spec, items: sel) { [weak self] result in
+            guard let self, let result else { return }
+            switch result {
+            case .success(let jobs):
+                self.setInfo(L("已发送 \(jobs.count) 个下载任务到 NAS「\(NASLink.shared.hostname)」，进度在传输页查看",
+                               "Sent \(jobs.count) download(s) to “\(NASLink.shared.hostname)” — follow them on the Transfers page"))
+            case .failure(let e):
+                self.setWarning(e.localizedDescription)
+            }
+        }
     }
 
     private func deleteSelected() {
@@ -2679,6 +2925,11 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
         panel.canChooseDirectories = true; panel.canChooseFiles = true; panel.allowsMultipleSelection = true
         panel.prompt = L("上传到这里", "Upload here")
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        if r.kind == .nas, let dir = NASPaths.absolute(path) {
+            NASTransfers.shared.push(panel.urls, toDir: dir)
+            setInfo(L("正在复制 \(panel.urls.count) 项到 NAS", "Copying \(panel.urls.count) item(s) to the NAS"))
+            return
+        }
         let rest = r.kind == .remote ? engine.sendCardsToSheet(panel.urls, remote: r.remote, root: path) : panel.urls
         guard !rest.isEmpty else { return }
         engine.addUploadJobs(sources: rest, destRemote: r.spec, destPath: path, intoChosenFolder: true)
@@ -2824,6 +3075,9 @@ final class BrowseVC: NSViewController, Refreshable, NSCollectionViewDataSource,
     func testMoveSelectedTo() { moveSelectedTo() }
     var testMovePicker: DriveFolderPicker? { presentedViewControllers?.compactMap { $0 as? DriveFolderPicker }.first }
     var testMenuTitles: [String] { let m = NSMenu(); menuNeedsUpdate(m); return m.items.map(\.title) }
+    var testBackgroundMenuTitles: [String] { backgroundMenu().items.map(\.title) }
+    func testDownloadToNAS() { downloadSelectedToNAS() }
+    var testNASSheet: NASDownloadSheet? { presentedViewControllers?.compactMap { $0 as? NASDownloadSheet }.first }
     func testTapSizeAction() { sizeActionTapped() }
     /// What the planner would walk for `list` at path `p` of the open cloud (nothing is requested)
     func testPlanTargets(_ list: [RemoteEntry], at p: String) -> [String] { root.map { planTargets($0, p, list).map(\.path) } ?? [] }

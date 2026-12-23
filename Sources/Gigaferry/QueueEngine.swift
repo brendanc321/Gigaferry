@@ -180,7 +180,7 @@ final class QueueEngine: ObservableObject {
     private var sleepAssertion: NSObjectProtocol?
     private var saveThrottle: Task<Void, Never>?
     private var historySaveThrottle: Task<Void, Never>?
-    private var runStartedAt: [UUID: Date] = [:]
+    var runStartedAt: [UUID: Date] = [:]
     private var restarting = false
     private var nextRestartAttempt: Date? = nil
     private var stateLoaded = false
@@ -907,6 +907,7 @@ final class QueueEngine: ObservableObject {
         jobs[i].status = .canceled
         jobs[i].jobid = nil
         jobs[i].finishedAt = Date()
+        discardBigState(jobs[i])
         recordHistory(jobs[i])
         updateKeepAwake(); scheduleSave()
     }
@@ -914,6 +915,7 @@ final class QueueEngine: ObservableObject {
         if let i = jobs.firstIndex(where: { $0.id == id }), jobs[i].status == .running {
             stopRcloneJob(jobs[i]); accumulateActiveTime(id); noteJobFinished(&jobs[i], success: false)
         }
+        if let j = jobs.first(where: { $0.id == id }), !j.status.isFinal { discardBigState(j) }
         jobs.removeAll { $0.id == id }
         updateKeepAwake(); scheduleSave()
     }
@@ -955,6 +957,7 @@ final class QueueEngine: ObservableObject {
 
     /// Stop the task's rclone run (pause / cancel / remove / card pulled). Remembered so a quick resume waits for it.
     func stopRcloneJob(_ job: TransferJob) {
+        if job.bigFile == true { stopBigJob(job.id); return }
         guard let jid = job.jobid else { return }
         stopRclone(jobid: jid, for: job.id)
     }
@@ -989,9 +992,10 @@ final class QueueEngine: ObservableObject {
         checkTimedResumes()
         applyBandwidthIfNeeded()
         rescanWaitingCards()
+        bigTick()   // big files waiting for the network: probe (BigFileRunner.swift)
         if globalPaused { return }
-        if activeJob != nil {
-            await pollActiveJob()
+        if let a = activeJob {
+            if a.bigFile != true { await pollActiveJob() }   // a big file reports its own progress
             return
         }
         // Cloud storage full: account-level stop until the user frees space and resumes
@@ -1009,7 +1013,7 @@ final class QueueEngine: ObservableObject {
         restarting = true
         defer { restarting = false }
         addLog(.error, L("后台服务意外退出，正在自动重启…", "Engine exited unexpectedly; restarting…"))
-        for i in jobs.indices where jobs[i].status == .running {
+        for i in jobs.indices where jobs[i].status == .running && jobs[i].bigFile != true {   // big files don't run in rclone
             accumulateActiveTime(jobs[i].id)
             noteJobFinished(&jobs[i], success: false)   // live speed / ETA idle; the run keeps this attempt's time
             jobs[i].status = .queued; jobs[i].jobid = nil
@@ -1084,6 +1088,11 @@ final class QueueEngine: ObservableObject {
             job = jobs[k]
         }
 
+        // Big files (≥ 1 GiB by default) go through the resumable engine as their own tasks (BigFileRunner.swift)
+        if await prepareBigFiles(id) { return }
+        guard stillStartable(id), let kb = jobs.firstIndex(where: { $0.id == id }) else { return }
+        job = jobs[kb]
+
         // 每次开始前清零该任务的统计组，避免暂停/重试后进度累加错乱
         _ = try? await client.call("core/stats-reset", ["group": job.group])
         guard stillStartable(id), let k1 = jobs.firstIndex(where: { $0.id == id }) else { return }
@@ -1132,7 +1141,9 @@ final class QueueEngine: ObservableObject {
             body["srcFs"] = fsWithBackendParams(job.sourceFs, settings: job.settings)
             body["dstFs"] = fsWithBackendParams(job.destFs, settings: job.settings)
             body["createEmptySrcDirs"] = true
-            if let f = buildFilter(job.settings) { body["_filter"] = f }
+            var f = buildFilter(job.settings) ?? [:]
+            if let ms = bigFilterMaxSize(job) { f["MaxSize"] = ms }   // big files have their own tasks
+            if !f.isEmpty { body["_filter"] = f }
         }
         let resp: [String: Any]
         do {
@@ -1269,7 +1280,7 @@ final class QueueEngine: ObservableObject {
         commit(job)
     }
 
-    func finish(_ job: inout TransferJob, success: Bool, error: String) {
+    func finish(_ job: inout TransferJob, success: Bool, error: String, kind kindOverride: JobErrorKind? = nil) {
         job.finishedAt = Date()
         liveFiles = []
         let failedNames = runtime.failedNames.removeValue(forKey: job.id) ?? []
@@ -1285,7 +1296,7 @@ final class QueueEngine: ObservableObject {
             if let s = job.averageSpeed { extra += " · " + L("平均 ", "avg ") + Format.speed(s) }
             addLog(.success, "✔ " + job.direction.doneVerb + L("：", ": ") + "\(job.sourceLabel) (\(extra))")
             recordHistory(job)   // no per-job notification: one summary when the whole queue is done
-            if autoVerify && job.direction == .upload {
+            if autoVerify && job.direction == .upload && job.bigFile != true {   // big files were checked by MD5
                 let id = job.id
                 DispatchQueue.main.async { [weak self] in self?.verify(id, full: false, automatic: true) }
             }
@@ -1308,7 +1319,7 @@ final class QueueEngine: ObservableObject {
             updateKeepAwake(); scheduleSave()
             return
         }
-        let kind = Self.classifyJobError(error, direction: job.direction, destIsLocal: job.destIsLocal, networkUp: runtime.networkUp,
+        let kind = kindOverride ?? Self.classifyJobError(error, direction: job.direction, destIsLocal: job.destIsLocal, networkUp: runtime.networkUp,
                                          sourceIsLocal: job.sourceIsLocal)
         job.error = error
         job.errorKind = kind
@@ -2122,6 +2133,11 @@ final class QueueEngine: ObservableObject {
 
     /// 列目录；失败返回 nil（区分“空文件夹”和“读取失败”）
     func listPath(remote: String, path: String) async -> [RemoteEntry]? {
+        if remote == NASPaths.spec {   // the paired Gigaferry NAS (NASFiles.swift)
+            let r = await NASPaths.list(path)
+            if r.entries == nil { lastListError = r.error }
+            return r.entries
+        }
         guard let client else { return nil }
         let resp: [String: Any]
         do {
@@ -2215,6 +2231,11 @@ final class QueueEngine: ObservableObject {
     }
 
     func makeFolder(remote: String, path: String) async -> Bool {
+        if remote == NASPaths.spec {
+            guard let abs = NASPaths.absolute(path), (try? await NASLink.shared.mkdir(abs)) != nil else { return false }
+            addLog(.info, L("已在 NAS 上新建文件夹：", "Created a folder on the NAS: ") + abs)
+            return true
+        }
         guard let client else { return false }
         let ok = (try? await client.call("operations/mkdir", ["fs": "\(remote):", "remote": path])) != nil
         if ok { addLog(.info, L("已新建文件夹：", "Created folder: ") + "\(remote):\(path)") }
@@ -2223,6 +2244,11 @@ final class QueueEngine: ObservableObject {
 
     @discardableResult
     func deleteEntry(remote: String, entry: RemoteEntry) async -> Bool {
+        if remote == NASPaths.spec {   // never a hard delete: into the NAS's _Gigaferry-trash
+            guard let abs = NASPaths.absolute(entry.path), let c = NASLink.shared.apiClient else { return false }
+            do { _ = try await c.localDelete([abs]); addLog(.warn, L("已移到 NAS 的回收站：", "Moved to the NAS's trash: ") + abs); return true }
+            catch { addLog(.error, L("删除失败：", "Delete failed: ") + abs + " — " + error.localizedDescription); return false }
+        }
         guard let client else { return false }
         let endpoint = entry.isDir ? "operations/purge" : "operations/deletefile"
         do {

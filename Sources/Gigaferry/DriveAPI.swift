@@ -10,7 +10,7 @@ import QuickLookThumbnailing
 // MARK: - 浏览位置
 
 struct BrowseRoot: Equatable, Codable, Hashable {
-    enum Kind: String, Codable { case remote, sharedWithMe, link, sharedDrive }
+    enum Kind: String, Codable { case remote, sharedWithMe, link, sharedDrive, nas }
     var kind: Kind
     var remote: String          // rclone 配置里的网盘名，例如 gdrive
     var folderID: String? = nil // link：分享链接里的文件夹 ID
@@ -29,6 +29,7 @@ struct BrowseRoot: Equatable, Codable, Hashable {
         case .sharedWithMe: return "\(remote),shared_with_me=true"
         case .link: return "\(remote),root_folder_id=\(folderID ?? "")"
         case .sharedDrive: return RemoteSpec.sharedDrive(remote: remote, id: driveID ?? "")
+        case .nas: return NASPaths.spec
         }
     }
     var symbol: String {
@@ -37,6 +38,7 @@ struct BrowseRoot: Equatable, Codable, Hashable {
         case .sharedWithMe: return "person.2"
         case .link: return "link"
         case .sharedDrive: return "person.3"
+        case .nas: return "server.rack"
         }
     }
 
@@ -112,6 +114,12 @@ extension QueueEngine {
     /// 移动（同一网盘内 Google Drive 是服务器端移动，几乎瞬间完成）。返回失败个数
     /// `names`: a new name in the destination for some items (source path → name), e.g. "Keep Both" or an undo
     func moveEntries(fromSpec: String, _ items: [RemoteEntry], toSpec: String, toDir: String, names: [String: String] = [:]) async -> Int {
+        if fromSpec == NASPaths.spec && toSpec == NASPaths.spec {   // inside the NAS: an instant rename(2)
+            guard let c = NASLink.shared.apiClient, let dest = NASPaths.absolute(toDir) else { return items.count }
+            let paths = items.compactMap { NASPaths.absolute($0.path) }
+            do { _ = try await c.localMove(paths, to: dest); return items.count - paths.count }
+            catch { addLog(.error, L("移动失败：", "Move failed: ") + error.localizedDescription); return items.count }
+        }
         guard let client else { return items.count }
         beginBackgroundOp(); defer { endBackgroundOp() }   // v1.4: keeps the Mac awake; "All done" waits for it
         var failed = 0
@@ -136,6 +144,11 @@ extension QueueEngine {
     }
 
     func renameEntry(spec: String, _ e: RemoteEntry, to newName: String) async -> Bool {
+        if spec == NASPaths.spec {
+            guard let abs = NASPaths.absolute(e.path), let c = NASLink.shared.apiClient else { return false }
+            do { _ = try await c.localRename(abs, to: newName); addLog(.info, L("已重命名：", "Renamed: ") + "\(e.name) → \(newName)"); return true }
+            catch { addLog(.error, L("重命名失败：", "Rename failed: ") + "\(e.name) — \(error.localizedDescription)"); return false }
+        }
         let parent = (e.path as NSString).deletingLastPathComponent
         let renamed = RemoteEntry(name: e.name, path: e.path, size: e.size, isDir: e.isDir, modTime: e.modTime)
         // 借用 move：目标目录不变，只换名字
@@ -159,6 +172,11 @@ extension QueueEngine {
 
     /// 直接取到本机某个文件夹（拖到访达时用；大文件/文件夹改走下载队列）
     func fetchToLocal(spec: String, _ e: RemoteEntry, into dir: URL) async -> Bool {
+        if spec == NASPaths.spec {   // a NAS item dragged to Finder: a resumable download (shows on the Transfers page)
+            guard let abs = NASPaths.absolute(e.path) else { return false }
+            NASTransfers.shared.pull([(abs, e.isDir, e.size)], into: dir)
+            return true
+        }
         guard let client else { return false }
         beginBackgroundOp(); defer { endBackgroundOp() }   // v1.4: keeps the Mac awake; "All done" waits for it
         do {
@@ -249,12 +267,14 @@ extension QueueEngine {
 
     /// 当前浏览目录在 Drive 里的文件夹 ID（根目录 = root / 链接 ID；「与我共享」根目录没有 ID）
     func driveFolderID(_ root: BrowseRoot, path: String) async -> String? {
+        if root.kind == .nas { return nil }
         if path.isEmpty {
             switch root.kind {
             case .remote: return "root"
             case .link: return root.folderID
             case .sharedWithMe: return nil
             case .sharedDrive: return root.driveID   // a Shared drive's root folder has the drive's ID
+            case .nas: return nil
             }
         }
         guard let client,
@@ -265,6 +285,7 @@ extension QueueEngine {
 
     /// 一次取回整个文件夹的缩略图链接、视频时长等（按文件 ID 索引）
     func driveFolderMeta(_ root: BrowseRoot, path: String) async -> [String: DriveFileMeta] {
+        if root.kind == .nas { return [:] }
         guard remote(named: root.remote)?.isDrive == true else { return [:] }
         let query: String
         if let fid = await driveFolderID(root, path: path) {

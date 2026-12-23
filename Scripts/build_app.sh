@@ -80,6 +80,22 @@ for f in Resources/Localizations/*.json; do
 done
 [ -n "$LANGS" ] && echo "  translations:$LANGS" || echo "  translations: none (English and Simplified Chinese only)"
 
+# Finder's right-click items for a Gigaferry NAS. The NAS server isn't public yet, so they are left out unless asked
+# for (GIGAFERRY_NAS_SERVICES=1): macOS shows them to everyone, paired or not.
+NAS_SERVICES=""
+if [ "${GIGAFERRY_NAS_SERVICES:-0}" = 1 ]; then
+  for item in "Copy to NAS with ${APP_NAME}…|copyToNASWithGigaferry" "Back up to NAS and Google Drive|backupToNASAndGoogleWithGigaferry"; do
+    NAS_SERVICES+="    <dict>
+      <key>NSMenuItem</key><dict><key>default</key><string>${item%%|*}</string></dict>
+      <key>NSMessage</key><string>${item##*|}</string>
+      <key>NSPortName</key><string>${APP_NAME}</string>
+      <key>NSRequiredContext</key><dict/>
+      <key>NSSendFileTypes</key><array><string>public.item</string></array>
+    </dict>
+"
+  done
+fi
+
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -91,8 +107,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>${APP_NAME}</string>
   <key>CFBundleIconFile</key><string>${APP_NAME}</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>20</string>
-  <key>CFBundleShortVersionString</key><string>1.7.1</string>
+  <key>CFBundleVersion</key><string>21</string>
+  <key>CFBundleShortVersionString</key><string>1.8.0</string>
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>
@@ -110,13 +126,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSServices</key>
   <array>
     <dict>
-      <key>NSMenuItem</key><dict><key>default</key><string>Upload with ${APP_NAME}</string></dict>
+      <key>NSMenuItem</key><dict><key>default</key><string>Upload to Google Drive with ${APP_NAME}…</string></dict>
       <key>NSMessage</key><string>uploadWithGigaferry</string>
       <key>NSPortName</key><string>${APP_NAME}</string>
       <key>NSRequiredContext</key><dict/>
       <key>NSSendFileTypes</key><array><string>public.item</string></array>
     </dict>
-  </array>
+${NAS_SERVICES}  </array>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
@@ -124,6 +140,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHumanReadableCopyright</key><string>${APP_NAME} · MIT License · a front-end for rclone (MIT).</string>
   <key>NSAppTransportSecurity</key>
   <dict><key>NSAllowsLocalNetworking</key><true/></dict>
+  <key>NSLocalNetworkUsageDescription</key><string>${APP_NAME} connects to Gigaferry NAS on your local network to send downloads to it and show its queue.</string>
   <key>NSRemovableVolumesUsageDescription</key><string>${APP_NAME} reads your memory cards and drives to back them up to the cloud. It never changes or deletes anything on them.</string>
   <key>NSNetworkVolumesUsageDescription</key><string>${APP_NAME} reads files on network drives you choose to back up. It never changes or deletes anything on them.</string>
 </dict>

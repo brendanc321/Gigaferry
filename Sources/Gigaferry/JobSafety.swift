@@ -155,6 +155,8 @@ extension QueueEngine {
                 return String(decoding: bytes, as: UTF8.self)
             }
             out.insert(path)
+            // mountedVolumeURLs gives standardized paths ("/private/tmp/x" → "/tmp/x"): accept that spelling too
+            out.insert(URL(fileURLWithPath: path).standardizedFileURL.path)
         }
         return out
     }
@@ -170,7 +172,8 @@ extension QueueEngine {
         var prefix = ProcessInfo.processInfo.environment["GIGAFERRY_VOLUME_FILTER"]
         // Test runs (GIGAFERRY_DATA_DIR) never read the metadata of the Mac's real drives: only their own CFTEST_ images
         if isTestDataDir, (prefix ?? "").isEmpty { prefix = "CFTEST_" }
-        let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [], options: [.skipHiddenVolumes]) ?? []
+        // Test runs also see their own hidden (-nobrowse) CFTEST_ images, so they never show up in Finder
+        let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [], options: isTestDataDir ? [] : [.skipHiddenVolumes]) ?? []
         let local = Self.localMountPoints()
         // Card-ingest test cards (GIGAFERRY_FAKE_CARDS, test runs only) count as mounted while not "ejected"
         let fakes = FakeCards.volumes().map { MountedVolumeInfo(url: $0.url.standardizedFileURL, name: $0.name, uuid: $0.uuid, total: $0.total) }

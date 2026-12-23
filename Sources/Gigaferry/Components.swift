@@ -76,6 +76,7 @@ enum Format {
     }
     static func relative(_ date: Date?) -> String {
         guard let date else { return "" }
+        if abs(date.timeIntervalSinceNow) < 5 { return L("刚刚", "just now") }      // never "in 0 seconds"
         let f = RelativeDateTimeFormatter()
         f.locale = Loc.appleLocale
         return f.localizedString(for: date, relativeTo: Date())
@@ -149,6 +150,20 @@ func vstack(_ views: [NSView], spacing: CGFloat = 6, alignment: NSLayoutConstrai
     s.alignment = alignment
     return s
 }
+/// A row whose text buttons (invisible padding around the words) line up with the text above and below them
+func flushRow(left: NSView? = nil, right: NSView? = nil, inset: CGFloat = 11) -> NSView {
+    let v = NSView()
+    v.translatesAutoresizingMaskIntoConstraints = false
+    for (b, atLeft) in [(left, true), (right, false)] {
+        guard let b else { continue }
+        b.translatesAutoresizingMaskIntoConstraints = false
+        v.addSubview(b)
+        NSLayoutConstraint.activate([b.topAnchor.constraint(equalTo: v.topAnchor), b.bottomAnchor.constraint(equalTo: v.bottomAnchor),
+                                     atLeft ? b.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: -inset) : b.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: inset)])
+    }
+    return v
+}
+
 func flexibleSpacer() -> NSView {
     let v = NSView()
     v.setContentHuggingPriority(.defaultLow, for: .horizontal)

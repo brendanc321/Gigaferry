@@ -374,6 +374,11 @@ struct TransferJob: Identifiable, Codable, Equatable {
 
     // v1.4 (all optional so older state.json / history.json still decode)
     var presetID: String? = nil          // preset chosen for this task from its row menu (nil = derive from settings)
+    var bigFile: Bool? = nil             // one big file moved by the resumable engine (BigFiles.swift), not rclone
+    var bigFileID: String? = nil         // big download: the Drive file id
+    var bigConflict: String? = nil       // big upload: same-name rule decided when it was split off (cards: moveAside)
+    var bigSplit: [String]? = nil        // folder task: big files handed to their own tasks (rclone skips files that big)
+    var resume: ResumeInfo? = nil        // interruptions / bytes saved by resuming (big files)
     var volumeTotal: Int64? = nil        // card capacity: identifies the card when it has no volume UUID
     var volumeRoot: String? = nil        // where the card was mounted when last seen (rewritten if it comes back at another path)
     var volumeLastSeen: Date? = nil      // last time the card was seen mounted (shown while waiting for it)
