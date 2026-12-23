@@ -5,6 +5,11 @@
 <h1 align="center">Gigaferry — the fast Google Drive client for Mac</h1>
 
 <p align="center">
+  Made by <a href="https://brominestudio.com/">Bromine Studio</a> in Toronto. <a href="https://brominestudio.com/products/gigaferry">About the app</a><br>
+  由多伦多的 <a href="https://brominestudio.com/zh">Bromine Studio</a> 开发。<a href="https://brominestudio.com/zh/products/gigaferry">中文介绍</a>
+</p>
+
+<p align="center">
   <b>Upload and download Google Drive at full broadband speed. Browse it like Finder. Free and open source.</b><br>
   Multi-threaded Google Drive uploader &amp; downloader · Finder-style Drive browser · SD card / SSD backup · native macOS app powered by <a href="https://rclone.org">rclone</a>
 </p>
